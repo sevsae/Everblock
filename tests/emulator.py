@@ -87,9 +87,9 @@ def shot(name):
 def booted():
     adb("wait-for-device", timeout=400)
     wait("Android has started", lambda: shell("getprop sys.boot_completed").strip() == "1", 400)
-    adb("root")
-    time.sleep(3)
-    adb("wait-for-device")
+    # Becoming root restarts the connection, which can also drop it while it is being asked for.
+    wait("the test is root", lambda: (adb("root", check=False), adb("wait-for-device"),
+                                      shell("id -u").strip() == "0")[-1], 90)
     shell("input keyevent 82; svc power stayon true")
     adb("forward", "tcp:25565", "tcp:25565")
 
