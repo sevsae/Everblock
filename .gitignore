@@ -1,0 +1,4 @@
+# Minecraft's own files must never be uploaded.
+everblock-game-files*
+dist/
+horizon/

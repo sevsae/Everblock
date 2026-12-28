@@ -1,0 +1,200 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# Everblock: keeps a Horizon (Rust) Minecraft server running on an Android tablet, inside Termux.
+# Horizon does the serving, crash restarts, backups, web panel and update rollback; this script adds what
+# Android needs: starting at boot, coming back after Android kills it, and updates from this repository.
+set -u
+
+EB="${EVERBLOCK_HOME:-$HOME/everblock}"
+URL="${EVERBLOCK_URL:-https://github.com/sevsae/Everblock/releases/latest/download}"
+CHECK_EVERY="${EVERBLOCK_CHECK_EVERY:-60}"
+APP="$EB/app"
+WORLD="$EB/world"
+STOPPED="$EB/stopped"      # there while the owner wants the server off
+BOOT="$HOME/.termux/boot/everblock"
+export TMPDIR="${TMPDIR:-${PREFIX:-/usr}/tmp}"
+
+say() { echo "everblock: $*"; }
+die() { echo "everblock: $*" >&2; exit 1; }
+note() { echo "$(date '+%F %T') $*" >> "$EB/everblock.log"; }
+hz() { "$APP/current/horizon-server" --dir "$WORLD" "$@"; }
+release() { basename "$(readlink -f "$APP/current")"; }
+is_down() { case "$(hz status --json 2>/dev/null)" in *'"phase":"stopped"'*) return 0 ;; *) return 1 ;; esac; }
+nobody_on() { is_down || hz cmd list 2>/dev/null | grep -q 'There are 0 '; }
+is_set_up() { [ -f "$WORLD/server.toml" ]; }
+
+# The panel can only listen on the Tailscale address once Tailscale is connected, which takes a moment after boot.
+wait_tailscale() {
+  ip=$(sed -n 's/^bind = "\(100\.[0-9.]*\):[0-9]*".*/\1/p' "$WORLD/server.toml" | head -n 1)
+  [ -n "$ip" ] || return 0
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    ping -c 1 -W 2 "$ip" >/dev/null 2>&1 && return 0
+    sleep 5
+  done
+  note "Tailscale isn't connected yet; starting without waiting longer"
+}
+
+# One keeper per tablet, held by a lock. 9>&- keeps the lock out of the server it starts: otherwise the server
+# would hold it after the keeper dies, and no new keeper could take over.
+keeper() {
+  exec 9>"$EB/keeper.lock"
+  flock -n 9 || exit 0
+  note "keeper started ($(release))"
+  while :; do
+    if [ ! -e "$STOPPED" ] && is_set_up; then
+      if is_down; then
+        wait_tailscale
+        note "server is down, starting it"
+        hz start >> "$EB/everblock.log" 2>&1 9>&- || note "start failed; trying again"
+      fi
+      today=$(date +%F)
+      if [ "$(cat "$EB/last-update-check" 2>/dev/null)" != "$today" ] && nobody_on; then
+        echo "$today" > "$EB/last-update-check"
+        before=$(release)
+        update >> "$EB/everblock.log" 2>&1 9>&-
+        find "$WORLD/logs" -name '*.gz' -mtime +30 -delete 2>/dev/null
+        tail -n 2000 "$EB/everblock.log" > "$EB/everblock.log.new" && mv "$EB/everblock.log.new" "$EB/everblock.log"
+        # Carry on as the updated script, which takes the lock afresh.
+        [ "$(release)" = "$before" ] || { exec 9>&-; exec "$APP/current/everblock" keeper; }
+      fi
+    fi
+    sleep "$CHECK_EVERY" 9>&-
+  done
+}
+
+start_keeper() {
+  # Keeps the tablet's CPU awake with the screen off. Outside a real Termux app there is nothing to call.
+  timeout 10 termux-wake-lock >/dev/null 2>&1 || true
+  nohup setsid "$APP/current/everblock" keeper >/dev/null 2>&1 &
+}
+
+start() {
+  is_set_up || die "not set up yet: run  everblock setup"
+  rm -f "$STOPPED"
+  if is_down; then wait_tailscale; hz start || die "it didn't start; see: everblock logs"; else say "already running"; fi
+  start_keeper
+}
+
+stop() {
+  touch "$STOPPED"
+  if is_down; then say "already stopped"; else hz stop; fi
+}
+
+# latest.txt is one line: <release> <minecraft version> <sha256 of the archive>
+update() {
+  line=$(curl -fsSL --retry 3 --max-time 60 "$URL/latest.txt") || { say "couldn't check for updates (offline?)"; return 1; }
+  # shellcheck disable=SC2086
+  set -- $line
+  [ $# -eq 3 ] || { say "the update list is unreadable"; return 1; }
+  tag=$1 mc=$2 sum=$3
+  [ "$tag" != "$(release)" ] || { say "up to date ($tag)"; return 0; }
+  if [ "$mc" != "$(cat "$APP/current/minecraft-version")" ]; then
+    say "release $tag is for Minecraft $mc. It needs new game files from your PC first, see the README."
+    return 0
+  fi
+  if [ "$(cat "$EB/bad-release" 2>/dev/null)" = "$tag" ]; then say "skipping $tag: it didn't start here before"; return 0; fi
+  file="$TMPDIR/everblock-android-arm64.tar.gz"
+  curl -fsSL --retry 3 --max-time 1800 -o "$file" "$URL/everblock-android-arm64.tar.gz" || { rm -f "$file"; say "download failed"; return 1; }
+  if ! echo "$sum  $file" | sha256sum -c - >/dev/null 2>&1; then rm -f "$file"; say "the download is damaged, not installing it"; return 1; fi
+  # Backs up the world, switches, and goes back by itself if the new version doesn't come up.
+  if hz update --archive "$file" --version "$tag"; then
+    say "updated to $tag"; rm -f "$file"
+  else
+    echo "$tag" > "$EB/bad-release"; rm -f "$file"; say "update to $tag failed, still on $(release)"; return 1
+  fi
+}
+
+import_files() {
+  mc=$(cat "$APP/current/minecraft-version")
+  pack="${1:-$HOME/storage/downloads/everblock-game-files-$mc.tar.gz}"
+  if [ ! -e "$pack" ] && [ $# -eq 0 ] && [ ! -d "$HOME/storage" ]; then
+    say "Android will ask for file access, so Everblock can read your Downloads folder. Tap Allow."
+    termux-setup-storage || true
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do [ -d "$HOME/storage/downloads" ] && break; sleep 2; done
+  fi
+  [ -f "$pack" ] || die "no game files at $pack. Make them on your PC with pc/pack-game-files.ps1, copy the file to the tablet's Downloads folder, then run this again."
+  say "unpacking the game files (a few minutes)"
+  rm -rf "$EB/import"; mkdir -p "$EB/import"
+  tar -xzf "$pack" -C "$EB/import" && hz import-resources "$EB/import"
+  ok=$?
+  rm -rf "$EB/import"
+  [ $ok -eq 0 ] || die "the game files couldn't be used"
+}
+
+autostart() {
+  mkdir -p "$HOME/.termux/boot"
+  printf '#!%s/bin/sh\nexec %s/current/everblock boot\n' "$PREFIX" "$APP" > "$BOOT"
+  chmod 700 "$BOOT"
+  # Optional: with the Termux:API app, Android itself revives Everblock every 15 minutes if it was killed.
+  if command -v termux-job-scheduler >/dev/null 2>&1; then
+    timeout 15 termux-job-scheduler --job-id 8130 --period-ms 900000 --persisted true --script "$BOOT" >/dev/null 2>&1 \
+      || say "the 15 minute check is off (it needs the Termux:API app)"
+  fi
+}
+
+setup() {
+  mkdir -p "$WORLD"
+  mc=$(cat "$APP/current/minecraft-version")
+  [ -f "$APP/game-files/horizon-client/$mc/horizon-resources.json" ] || import_files
+  if ! is_set_up; then
+    # Asks for the EULA, the world, the port and who may join. Only the owner can accept the EULA.
+    hz init || die "setup didn't finish; run  everblock setup  again"
+    # Light settings for a tablet; change any of them later in the panel or with: everblock server config set
+    hz config set engine.low_memory=true server.view_distance=8 server.simulation_distance=6 \
+      server.max_players=10 backups.keep=8 server.motd=Everblock >/dev/null || die "couldn't write the settings"
+  fi
+  autostart
+  start
+  say "done. Friends join at <this tablet's Tailscale address>:$(sed -n 's/^port = \([0-9]*\).*/\1/p' "$WORLD/server.toml" | head -n 1)"
+  say "control screen: everblock panel"
+}
+
+panel() {
+  link=$(hz panel) || exit 1
+  echo "$link"
+  url=$(echo "$link" | grep -o 'http://[^ ]*' | head -n 1)
+  [ -z "$url" ] || termux-open-url "$url" 2>/dev/null || true
+}
+
+remote() {
+  case "${1:-}" in
+    100.*.*.*) hz config set "panel.bind=$1:8130" ;;
+    off) hz config set panel.bind=127.0.0.1:8130 ;;
+    *) die "usage: everblock remote 100.x.y.z   (this tablet's Tailscale address), or: everblock remote off" ;;
+  esac || exit 1
+  is_down || hz stop
+  [ -e "$STOPPED" ] || start
+}
+
+usage() {
+  cat <<'EOF'
+everblock setup            first-time setup
+everblock start | stop     turn the server on or off (it stays that way across restarts of the tablet)
+everblock status           players, speed and memory
+everblock panel            open the control screen
+everblock remote 100.x.y.z let your other Tailscale devices open the control screen (remote off: tablet only)
+everblock allow NAME       let a player join        everblock op NAME      make a player an operator
+everblock backup           back up the world now    everblock update       update now
+everblock logs             follow the server log    everblock server ...   any horizon-server command
+EOF
+}
+
+command=${1:-help}; [ $# -eq 0 ] || shift
+case "$command" in
+  setup) setup ;;
+  start) start ;;
+  stop) stop ;;
+  boot) [ -e "$STOPPED" ] || { is_set_up && start_keeper; } ;;
+  keeper) keeper ;;
+  status) echo "Everblock $(release)"; hz status; [ ! -e "$STOPPED" ] || say "turned off; everblock start turns it on" ;;
+  panel) panel ;;
+  remote) remote "$@" ;;
+  allow) hz whitelist add "$@" ;;
+  op) hz op "$@" ;;
+  backup) hz backup "$@" ;;
+  update) rm -f "$EB/bad-release"; update ;;
+  import) import_files "$@" ;;
+  logs) hz logs -f ;;
+  server) hz "$@" ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 2 ;;
+esac
