@@ -1,15 +1,17 @@
 name: App
-# Builds and publishes the Everblock app. Installed apps update themselves from the newest release. Run by hand, it
-# also tries the app on an Android emulator. Without the SIGNING_KEY secret (pc/make-signing-key.ps1) nothing is published.
+# Builds the Everblock app whenever it changes. Run by hand, it also uses the app on an Android emulator, and publishes
+# it if you ask for that and everything passes. Installed apps update themselves from the newest release.
+# Without the SIGNING_KEY secret (pc/make-signing-key.ps1) nothing is published.
 on:
   push:
     branches: [main]
     paths: ['app/**', '.github/workflows/app.yml']
-  workflow_run:
-    workflows: [Engine]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish it if every test passes
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -18,23 +20,24 @@ concurrency:
 
 jobs:
   engine:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     uses: ./.github/workflows/engine.yml
 
   build:
     name: Build
     needs: engine
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     outputs:
       signed: ${{ steps.key.outputs.signed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - uses: actions/download-artifact@v4
-        with: { name: engine-arm64-v8a, path: tablet }
+        with: { pattern: 'engine-*-arm64-v8a', path: tablet, merge-multiple: true }
       - uses: actions/download-artifact@v4
-        with: { name: engine-x86_64, path: emulator }
+        with: { pattern: 'engine-*-x86_64', path: emulator, merge-multiple: true }
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'tables-*', path: tables, merge-multiple: true }
       - id: key
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
@@ -49,12 +52,12 @@ jobs:
           fi
       - run: |
           shellcheck app/build.sh
-          . ./horizon.conf
           mkdir dist test
-          sh app/build.sh tablet "$GITHUB_RUN_NUMBER" "$MINECRAFT" "$RUNNER_TEMP/key.p12" dist/Everblock.apk
-          sh app/build.sh emulator 1 "$MINECRAFT" "$RUNNER_TEMP/key.p12" test/first.apk
-          sh app/build.sh emulator 2 "$MINECRAFT" "$RUNNER_TEMP/key.p12" test/second.apk
-          echo "$GITHUB_RUN_NUMBER $MINECRAFT" > dist/latest.txt
+          sh app/build.sh tablet tables "$GITHUB_RUN_NUMBER" "$RUNNER_TEMP/key.p12" dist/Everblock.apk
+          sh app/build.sh emulator tables 1 "$RUNNER_TEMP/key.p12" test/first.apk
+          sh app/build.sh emulator tables 2 "$RUNNER_TEMP/key.p12" test/second.apk
+          # The app's number, then the Minecraft versions in it, oldest first.
+          echo "$GITHUB_RUN_NUMBER" $(ls tables | sort -V) | tee dist/latest.txt
           rm "$RUNNER_TEMP/key.p12"
       - uses: actions/upload-artifact@v4
         with: { name: app, path: dist }
@@ -66,7 +69,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -85,7 +88,7 @@ jobs:
           echo no | "$sdk/avdmanager" create avd -n tablet -k "$image" -d pixel_c
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           nohup "$ANDROID_HOME/emulator/emulator" -avd tablet -no-window -no-audio -no-boot-anim -no-snapshot \
-            -gpu swiftshader_indirect -memory 4096 -partition-size 8192 > emulator.log 2>&1 &
+            -gpu swiftshader_indirect -memory 6144 -partition-size 8192 > emulator.log 2>&1 &
           sleep 10
           kill -0 $! || { cat emulator.log; exit 1; }
       - run: python3 tests/emulator.py test/first.apk test/second.apk
@@ -97,8 +100,8 @@ jobs:
 
   release:
     name: Publish
-    needs: build
-    if: github.ref == 'refs/heads/main' && needs.build.outputs.signed == 'true'
+    needs: [build, test]
+    if: inputs.publish && github.ref == 'refs/heads/main' && needs.build.outputs.signed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -111,8 +114,8 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          . ./horizon.conf
-          gh release create "v$MINECRAFT-$GITHUB_RUN_NUMBER" dist/Everblock.apk dist/latest.txt --target "$GITHUB_SHA" \
-            --title "Everblock $GITHUB_RUN_NUMBER for Minecraft $MINECRAFT" --notes "Open Everblock.apk on the tablet to install it.
+          versions=$(cut -d ' ' -f 2- dist/latest.txt | sed 's/ /, /g')
+          gh release create "v$GITHUB_RUN_NUMBER" dist/Everblock.apk dist/latest.txt --target "$GITHUB_SHA" \
+            --title "Everblock $GITHUB_RUN_NUMBER" --notes "Open Everblock.apk on the tablet to install it. It runs Minecraft $versions.
 
-          Contains [Horizon](https://github.com/horizon-rust/horizon/tree/$HORIZON_COMMIT) (LGPL-3.0), changed by \`patches/android.py\` and built by \`.github/workflows/engine.yml\` in this repository."
+          Contains [Horizon](https://github.com/horizon-rust/horizon) (LGPL-3.0) at the commits in \`versions/\`, changed by \`patches/android.py\` and built by \`.github/workflows/engine.yml\` in this repository."

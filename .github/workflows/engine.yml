@@ -1,22 +1,79 @@
 name: Engine
-# Builds Horizon's server programs for Android: arm64-v8a for tablets, x86_64 for the emulator the app is tested in.
-# It takes about an hour, so the result is kept until the Horizon commit, the patch or this file changes.
+# Builds Horizon for each Minecraft version in versions/: its programs for Android (arm64-v8a for tablets, x86_64 for
+# the emulator the app is tested in) and the tables that let a tablet prepare the game files without Java.
+# A program takes most of an hour, so each result is kept until its own Horizon commit, the patch or this file changes.
 on:
   push:
     branches: [main]
-    paths: [horizon.conf, 'patches/**', '.github/workflows/engine.yml']
+    paths: ['versions/**', 'patches/**', tables.py, '.github/workflows/engine.yml']
   workflow_call:
 permissions:
   contents: read
 
 jobs:
+  versions:
+    name: Versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - id: list
+        run: basename -s .conf versions/*.conf | sort -V | jq -Rnc '[inputs]' | sed 's/^/list=/' | tee -a "$GITHUB_OUTPUT"
+
+  tables:
+    name: ${{ matrix.minecraft }} tables
+    needs: versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        minecraft: ${{ fromJSON(needs.versions.outputs.list) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: grep -v '^#' "versions/${{ matrix.minecraft }}.conf" >> "$GITHUB_ENV"
+      - id: made
+        uses: actions/cache@v4
+        with:
+          path: tables
+          key: tables-${{ matrix.minecraft }}-${{ hashFiles(format('versions/{0}.conf', matrix.minecraft), 'tables.py') }}
+      - if: steps.made.outputs.cache-hit != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: horizon-rust/horizon
+          ref: ${{ env.HORIZON_COMMIT }}
+          path: horizon
+          persist-credentials: false
+      - if: steps.made.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 25 }
+      - if: steps.made.outputs.cache-hit != 'true'
+        name: Make the tables
+        env:
+          RUSTFLAGS: -C debuginfo=0
+        run: |
+          rustup toolchain install "$(cat horizon/tools/ci/rust-version)" --profile minimal
+          rustup default "$(cat horizon/tools/ci/rust-version)"
+          (cd horizon && cargo build --release --locked -p horizon-prepare)
+          python3 tables.py horizon horizon/target/release/horizon-prepare "tables/${{ matrix.minecraft }}" "$OLDER_CLIENTS"
+      - run: ls -l "tables/${{ matrix.minecraft }}" && cat "tables/${{ matrix.minecraft }}/game.json"
+      - uses: actions/upload-artifact@v4
+        with: { name: 'tables-${{ matrix.minecraft }}', path: tables, retention-days: 14 }
+
   build:
-    name: ${{ matrix.abi }}
+    name: ${{ matrix.minecraft }} ${{ matrix.abi }}
+    needs: versions
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
+        minecraft: ${{ fromJSON(needs.versions.outputs.list) }}
+        abi: [arm64-v8a, x86_64]
         include:
           # The Tab S10 FE's cores, and every tablet chip since about 2019, run Cortex-A76 code.
           - { abi: arm64-v8a, target: aarch64-linux-android, cpu: cortex-a76 }
@@ -24,12 +81,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - run: grep -v '^#' horizon.conf >> "$GITHUB_ENV"
+      - run: grep -v '^#' "versions/${{ matrix.minecraft }}.conf" >> "$GITHUB_ENV"
       - id: built
         uses: actions/cache@v4
         with:
           path: out
-          key: engine-${{ matrix.abi }}-${{ hashFiles('horizon.conf', 'patches/**', '.github/workflows/engine.yml') }}
+          key: engine-${{ matrix.minecraft }}-${{ matrix.abi }}-${{ hashFiles(format('versions/{0}.conf', matrix.minecraft), 'patches/**', '.github/workflows/engine.yml') }}
       - if: steps.built.outputs.cache-hit != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,9 +117,11 @@ jobs:
             echo "HORIZON_GAME_BUILD_ID=$HORIZON_COMMIT"
           } >> "$GITHUB_ENV"
       - if: steps.built.outputs.cache-hit != 'true'
-        name: Build the server
+        name: Build the server and the preparer
         working-directory: horizon
-        run: cargo build --release --locked --target ${{ matrix.target }} -p horizon-server --bin horizon-server
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p horizon-prepare --bin horizon-prepare
+          cargo build --release --locked --target ${{ matrix.target }} -p horizon-server --bin horizon-server
       - if: steps.built.outputs.cache-hit != 'true'
         name: Build the game
         working-directory: horizon
@@ -73,12 +132,13 @@ jobs:
           # Android only lets an app run programs it was installed with, and only installs files named lib*.so.
           mkdir -p "out/${{ matrix.abi }}"
           release=horizon/target/${{ matrix.target }}/release
-          llvm-strip -o "out/${{ matrix.abi }}/libhorizon_server.so" "$release/horizon-server"
-          llvm-strip -o "out/${{ matrix.abi }}/libhorizon_engine.so" "$release/horizon-client"
+          llvm-strip -o "out/${{ matrix.abi }}/libserver_${{ matrix.minecraft }}.so" "$release/horizon-server"
+          llvm-strip -o "out/${{ matrix.abi }}/libprepare_${{ matrix.minecraft }}.so" "$release/horizon-prepare"
+          llvm-strip -o "out/${{ matrix.abi }}/libengine_${{ matrix.minecraft }}.so" "$release/horizon-client"
           cp horizon/LICENSE out/LICENSE.horizon.txt
-          cp horizon/THIRD_PARTY_NOTICES.md out/
+          cp horizon/THIRD_PARTY_NOTICES.md "out/THIRD_PARTY_NOTICES_${{ matrix.minecraft }}.md"
       - run: |
           ls -l out/*
           for f in out/${{ matrix.abi }}/*.so; do echo "$f"; readelf -d "$f" | grep NEEDED; done
       - uses: actions/upload-artifact@v4
-        with: { name: 'engine-${{ matrix.abi }}', path: out, retention-days: 14 }
+        with: { name: 'engine-${{ matrix.minecraft }}-${{ matrix.abi }}', path: out, retention-days: 14 }
