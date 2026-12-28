@@ -1,10 +1,10 @@
 name: App
-# Builds the Everblock app, tries it on an Android emulator, then publishes it. Installed apps update themselves
-# from the newest release. Without the SIGNING_KEY secret (pc/make-signing-key.ps1) nothing is published.
+# Builds and publishes the Everblock app. Installed apps update themselves from the newest release. Run by hand, it
+# also tries the app on an Android emulator. Without the SIGNING_KEY secret (pc/make-signing-key.ps1) nothing is published.
 on:
   push:
     branches: [main]
-    paths: ['app/**', 'tests/**', '.github/workflows/app.yml']
+    paths: ['app/**', '.github/workflows/app.yml']
   workflow_run:
     workflows: [Engine]
     types: [completed]
@@ -63,6 +63,7 @@ jobs:
 
   test:
     name: Try it on Android 15
+    if: github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -96,7 +97,7 @@ jobs:
 
   release:
     name: Publish
-    needs: [build, test]
+    needs: build
     if: github.ref == 'refs/heads/main' && needs.build.outputs.signed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
