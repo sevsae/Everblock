@@ -90,6 +90,8 @@ def booted():
     # Becoming root restarts the connection, which can also drop it while it is being asked for.
     wait("the test is root", lambda: (adb("root", check=False), adb("wait-for-device"),
                                       shell("id -u").strip() == "0")[-1], 90)
+    # The emulator's own home screen sometimes hangs, and the message about it would cover the app.
+    shell("settings put global hide_error_dialogs 1; am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
     shell("input keyevent 82; svc power stayon true")
     adb("forward", "tcp:25565", "tcp:25565")
 
