@@ -21,6 +21,8 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -43,20 +45,21 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.json.JSONObject;
 
-/** The app's one screen: first the two setup steps, then the server's controls. */
+/** The app's one screen: first the setup, then the server's controls. */
 public final class Main extends Activity {
     private static final int BACKGROUND = Color.rgb(20, 24, 22);
     private static final int TEXT = Color.rgb(232, 238, 233);
     private static final int QUIET = Color.rgb(158, 171, 162);
     private static final int GREEN = Color.rgb(127, 208, 105);
     private static final int GREY = Color.rgb(48, 57, 52);
-    private static final int CHOOSE_GAME_FILES = 1;
-    private static final int SAVE_BACKUP = 2;
-    private static final int CHOOSE_BACKUP = 3;
+    private static final int SAVE_BACKUP = 1;
+    private static final int CHOOSE_BACKUP = 2;
 
     /** One at a time, also when the screen is opened again: these commands change the same server. */
     private static final ExecutorService work = Executors.newSingleThreadExecutor();
     private static volatile boolean busy;
+    /** The newest screen. A job can outlive the one it was started from. */
+    private static Main shown;
 
     private final Handler screen = new Handler(Looper.getMainLooper());
     private final ExecutorService watching = Executors.newSingleThreadExecutor();
@@ -68,10 +71,12 @@ public final class Main extends Activity {
     /** What was typed during setup, kept when the page is drawn again. */
     private EditText names;
     private Switch offline;
+    private String version;
 
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        shown = this;
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(BACKGROUND);
         scroll.setFitsSystemWindows(true);
@@ -89,8 +94,11 @@ public final class Main extends Activity {
     protected void onResume() {
         super.onResume();
         visible = true;
-        if (!busy) {
+        if (!busy || page.getChildCount() == 0) {
             show();
+        }
+        if (busy) {
+            status.setText("Still working…");
         }
         watch();
     }
@@ -114,7 +122,7 @@ public final class Main extends Activity {
         status = text("", 18, GREEN);
         address = null;
         log = null;
-        if (Horizon.isSetUp(this)) {
+        if (Horizon.isSetUp(this, Versions.current(this))) {
             showControls();
         } else {
             showSetup();
@@ -122,14 +130,31 @@ public final class Main extends Activity {
     }
 
     private void showSetup() {
-        status.setText("Two steps and your server is ready.");
-        boolean ready = Horizon.hasGameFiles(this);
-        heading("1. Game files");
-        text(ready ? "Game files are in place."
-                : "Choose the everblock-game-files file you made on your PC.", 16, QUIET);
-        button(ready ? "Choose another file" : "Choose the file", !ready, v -> pick(CHOOSE_GAME_FILES, "*/*"));
+        status.setText("Set up your Minecraft server");
+        heading("Minecraft version");
+        text("Everyone who joins needs this version. You can switch later.", 14, QUIET);
+        List<String> versions = Versions.all(this);
+        if (version == null) {
+            version = versions.get(0);
+        }
+        RadioGroup choices = new RadioGroup(this);
+        for (String each : versions) {
+            RadioButton choice = new RadioButton(this);
+            choice.setId(View.generateViewId());
+            choice.setText("Minecraft " + each);
+            choice.setTextColor(TEXT);
+            choice.setTextSize(16);
+            choice.setMinHeight(dp(48));
+            choice.setButtonTintList(ColorStateList.valueOf(GREEN));
+            choice.setOnClickListener(v -> version = each);
+            choices.addView(choice);
+            if (each.equals(version)) {
+                choices.check(choice.getId());
+            }
+        }
+        page.addView(choices);
 
-        heading("2. Your server");
+        heading("Players");
         String typed = names == null ? "" : names.getText().toString();
         boolean letOffline = offline == null || offline.isChecked();
         names = field("Minecraft names that may join, yours first");
@@ -154,20 +179,24 @@ public final class Main extends Activity {
                 }
             }
             boolean withOffline = offline.isChecked();
-            if (!Horizon.hasGameFiles(this)) {
-                tell("Choose the game files first.");
-            } else if (players.isEmpty() || !players.stream().allMatch(Main::isName)) {
+            if (players.isEmpty() || !players.stream().allMatch(Main::isName)) {
                 tell("Type at least your own Minecraft name. Names have 3 to 16 letters, digits or _.");
             } else if (!eula.isChecked()) {
                 tell("A server can only run if you agree to the Minecraft EULA.");
             } else {
+                String chosen = version;
                 run("Creating the server…", () -> {
-                    Horizon.setUp(this, players, withOffline);
+                    if (!Horizon.hasGameFiles(this, chosen)) {
+                        Horizon.getGameFiles(this, chosen, this::progress);
+                    }
+                    Horizon.setUp(this, chosen, players, players.subList(0, 1), withOffline);
+                    Versions.use(this, chosen);
                     Server.turnOn(this);
                     return null;
                 });
             }
         });
+        text("This downloads about 45 MB from Mojang and takes a few minutes. Keep the app open.", 14, QUIET);
     }
 
     private void showControls() {
@@ -211,6 +240,15 @@ public final class Main extends Activity {
         page.addView(switches);
         loadSwitches(switches);
 
+        heading("Minecraft version");
+        String current = Versions.current(this);
+        text("This server runs Minecraft " + current + ".", 16, QUIET);
+        for (String each : Versions.all(this)) {
+            if (!each.equals(current)) {
+                button("Switch to Minecraft " + each, false, v -> askSwitch(current, each));
+            }
+        }
+
         heading("Backups and updates");
         text("The world is backed up inside the app. Save a copy elsewhere now and then.", 14, QUIET);
         button("Save a backup", false, v -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
@@ -227,7 +265,12 @@ public final class Main extends Activity {
                                 Uri.parse("package:" + getPackageName()))));
             }
         });
-        button("Replace the game files", false, v -> pick(CHOOSE_GAME_FILES, "*/*"));
+        button("Repair the game files", false, v -> ask("Download Minecraft " + current
+                + " from Mojang again and prepare it? The server restarts. Your world isn't touched.",
+                () -> run("Preparing…", () -> {
+                    Server.whileStopped(this, () -> Horizon.getGameFiles(this, current, this::progress));
+                    return "The game files are new again.";
+                })));
 
         heading("Server log");
         log = text("", 12, QUIET);
@@ -235,14 +278,54 @@ public final class Main extends Activity {
         log.setTextIsSelectable(true);
     }
 
+    private void askSwitch(String from, String to) {
+        String stays = "Players need Minecraft " + to + " to join then. The " + from
+                + " server and its world stay as they are, so you can switch back.\n\n";
+        if (Horizon.isSetUp(this, to)) {
+            ask(stays + "The " + to + " server goes on with its own world.", () -> switchTo(to, false));
+        } else if (Versions.compare(to, from) < 0) {
+            ask(stays + "An older Minecraft can't open your world, so the " + to + " server starts with a new one.",
+                    () -> switchTo(to, false));
+        } else {
+            new AlertDialog.Builder(this)
+                    .setMessage(stays + "What should the " + to + " server start with? The versions don't share what "
+                            + "happens in their worlds afterwards.")
+                    .setPositiveButton("A copy of my world", (dialog, which) -> switchTo(to, true))
+                    .setNegativeButton("A new world", (dialog, which) -> switchTo(to, false))
+                    .setNeutralButton("Cancel", null).show();
+        }
+    }
+
+    private void switchTo(String to, boolean withWorld) {
+        run("Switching to Minecraft " + to + "…", () -> {
+            // The server stays on during the long part.
+            if (!Horizon.hasGameFiles(this, to)) {
+                Horizon.getGameFiles(this, to, this::progress);
+            }
+            Server.whileStopped(this, () -> {
+                if (!Horizon.isSetUp(this, to)) {
+                    progress("Setting up the Minecraft " + to + " server…");
+                    Horizon.setUpFromCurrent(this, to, withWorld);
+                }
+                Versions.use(this, to);
+            });
+            return null;
+        });
+    }
+
     private void loadSwitches(LinearLayout into) {
         watching.execute(() -> {
             try {
                 boolean offlineNow = !Horizon.setting(this, "server", "online_mode");
                 boolean listedNow = Horizon.setting(this, "server", "whitelist");
+                String oldest = Versions.about(this, Versions.current(this)).getString("olderClients");
+                boolean olderNow = !oldest.isEmpty() && Horizon.setting(this, "server", "accept_older_clients");
                 runOnUiThread(() -> {
                     into.addView(offlineSwitch(offlineNow));
                     into.addView(listedSwitch(listedNow, offlineNow));
+                    if (!oldest.isEmpty()) {
+                        into.addView(olderSwitch(olderNow, oldest));
+                    }
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> tell(e.getMessage()));
@@ -286,6 +369,23 @@ public final class Main extends Activity {
         return view;
     }
 
+    private Switch olderSwitch(boolean now, String oldest) {
+        Switch view = newSwitch("Let older Minecraft versions join", now);
+        view.setOnClickListener(v -> {
+            view.setChecked(now);
+            ask(now ? "Only players with this server's Minecraft version can join then. The server restarts."
+                    : "Players with Minecraft " + oldest + " or newer can join too. Things their version doesn't have "
+                    + "look like something similar. Horizon is still working on this, so try it before you rely on "
+                    + "it. The server restarts.",
+                    () -> run("Changing who can join…", () -> {
+                        Server.whileStopped(this,
+                                () -> Horizon.run(this, "config", "set", "server.accept_older_clients=" + !now));
+                        return null;
+                    }));
+        });
+        return view;
+    }
+
     /** Shows the server's state while the screen is open. */
     private void watch() {
         if (!visible) {
@@ -319,7 +419,8 @@ public final class Main extends Activity {
     private String describe(JSONObject status) {
         if ("running".equals(status.optString("phase"))) {
             int players = Horizon.players(status);
-            return "Running, " + (players == 1 ? "1 player" : players + " players") + " online";
+            return "Running Minecraft " + Versions.current(this) + ", "
+                    + (players == 1 ? "1 player" : players + " players") + " online";
         }
         return Server.isOn(this) ? "Starting…" : "Stopped";
     }
@@ -352,23 +453,7 @@ public final class Main extends Activity {
             return;
         }
         Uri file = data.getData();
-        if (request == CHOOSE_GAME_FILES) {
-            run("Unpacking the game files…", () -> {
-                Server.whileStopped(this, () -> {
-                    try (InputStream in = getContentResolver().openInputStream(file)) {
-                        long[] shown = {0};
-                        Horizon.importGameFiles(this, in, bytes -> {
-                            long megabytes = bytes >> 20;
-                            if (megabytes >= shown[0] + 10) {
-                                shown[0] = megabytes;
-                                runOnUiThread(() -> status.setText("Unpacking the game files… " + megabytes + " MB"));
-                            }
-                        });
-                    }
-                });
-                return null;
-            });
-        } else if (request == SAVE_BACKUP) {
+        if (request == SAVE_BACKUP) {
             run("Saving a backup…", () -> {
                 Horizon.run(this, "backup");
                 try (OutputStream out = getContentResolver().openOutputStream(file)) {
@@ -415,15 +500,20 @@ public final class Main extends Activity {
             String message = said;
             runOnUiThread(() -> {
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                if (isDestroyed()) {
+                if (shown.isDestroyed()) {
                     return;
                 }
-                show();
+                shown.show();
                 if (message != null) {
-                    tell(message);
+                    shown.tell(message);
                 }
             });
         });
+    }
+
+    /** From a job: what it is doing now. */
+    private void progress(String doing) {
+        runOnUiThread(() -> shown.status.setText(doing));
     }
 
     private static boolean isName(String name) {

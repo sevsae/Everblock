@@ -13,6 +13,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Scanner;
 
 /** Updates the app from its GitHub releases. Android only accepts one signed with the same key. */
@@ -35,7 +36,7 @@ final class Updater {
     /** Returns what to tell the owner, or null when an update is being installed. */
     static String update(Context c, boolean owner) throws Exception {
         String[] latest;
-        try (InputStream in = open("latest.txt");
+        try (InputStream in = open(RELEASE + "latest.txt");
                 Scanner words = new Scanner(in, StandardCharsets.UTF_8.name()).useDelimiter("\\A")) {
             latest = words.next().trim().split("\\s+");
         }
@@ -43,11 +44,14 @@ final class Updater {
         if (Long.parseLong(latest[0]) <= installed) {
             return "You have the newest version.";
         }
-        String minecraft = c.getString(R.string.minecraft);
-        if (!latest[1].equals(minecraft) && !owner) {
-            c.getSystemService(NotificationManager.class).notify(2, Server.notification(c,
-                    "An update for Minecraft " + latest[1] + " is out. Everyone's game has to be updated too."));
-            return null;
+        String minecraft = Versions.current(c);
+        if (!Arrays.asList(latest).subList(1, latest.length).contains(minecraft)) {
+            String why = "The newest Everblock no longer runs Minecraft " + minecraft
+                    + ". Switch to another version first.";
+            if (!owner) {
+                c.getSystemService(NotificationManager.class).notify(2, Server.notification(c, why));
+            }
+            return why;
         }
         PackageInstaller installer = c.getPackageManager().getPackageInstaller();
         PackageInstaller.SessionParams params =
@@ -58,7 +62,7 @@ final class Updater {
         }
         int id = installer.createSession(params);
         try (PackageInstaller.Session session = installer.openSession(id)) {
-            try (InputStream in = open("Everblock.apk"); OutputStream out = session.openWrite("apk", 0, -1)) {
+            try (InputStream in = open(RELEASE + "Everblock.apk"); OutputStream out = session.openWrite("apk", 0, -1)) {
                 Horizon.copy(in, out, n -> { });
                 session.fsync(out);
             }
@@ -96,12 +100,12 @@ final class Updater {
         Server.resume();
     }
 
-    private static InputStream open(String name) throws IOException {
-        HttpURLConnection connection = (HttpURLConnection) new URL(RELEASE + name).openConnection();
+    static InputStream open(String link) throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) new URL(link).openConnection();
         connection.setConnectTimeout(20_000);
         connection.setReadTimeout(60_000);
         if (connection.getResponseCode() != 200) {
-            throw new IOException("GitHub answered " + connection.getResponseCode() + " for " + name + ".");
+            throw new IOException(connection.getURL().getHost() + " answered " + connection.getResponseCode() + ".");
         }
         return connection.getInputStream();
     }
