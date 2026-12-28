@@ -155,7 +155,7 @@ final class Horizon {
         }
     }
 
-    private static void download(JSONObject file, File to, LongConsumer progress) throws Exception {
+    static void download(JSONObject file, File to, LongConsumer progress) throws Exception {
         to.getParentFile().mkdirs();
         MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
         try (InputStream in = new DigestInputStream(Updater.open(file.getString("url")), sha1);
@@ -167,7 +167,7 @@ final class Horizon {
             found.append(String.format("%02x", b));
         }
         if (!found.toString().equals(file.getString("sha1"))) {
-            throw new IOException("The download from Mojang was damaged. Try again.");
+            throw new IOException("The download was damaged. Try again.");
         }
     }
 

@@ -174,6 +174,7 @@ public final class Server extends Service {
             say("Everblock: stopping a server left over from before.");
             Horizon.run(this, "stop");
         }
+        Features.apply(this);
         Horizon.locate(this);
         Process started;
         synchronized (starting) {
@@ -187,9 +188,22 @@ public final class Server extends Service {
                 new InputStreamReader(started.getInputStream(), StandardCharsets.UTF_8))) {
             for (String line; (line = out.readLine()) != null; ) {
                 say(line);
+                if (line.startsWith("Failed to load datapacks")) {
+                    withoutBroken(started);
+                }
             }
         }
         started.waitFor();
+    }
+
+    /** One bad feature keeps the whole server from starting, and its program then waits instead of ending. */
+    private void withoutBroken(Process started) throws Exception {
+        String problem = Features.undo(this);
+        if (problem != null) {
+            say("Everblock: " + problem);
+            getSystemService(NotificationManager.class).notify(2, notification(this, problem));
+            started.destroy();
+        }
     }
 
     @Override

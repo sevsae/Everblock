@@ -43,6 +43,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /** The app's one screen: first the setup, then the server's controls. */
@@ -68,6 +69,9 @@ public final class Main extends Activity {
     private TextView address;
     private TextView log;
     private boolean visible;
+    private boolean inFeatures;
+    /** Counts how often the page was drawn, so that what loads late isn't added to a newer one. */
+    private int drawn;
     /** What was typed during setup, kept when the page is drawn again. */
     private EditText names;
     private Switch offline;
@@ -97,9 +101,6 @@ public final class Main extends Activity {
         if (!busy || page.getChildCount() == 0) {
             show();
         }
-        if (busy) {
-            status.setText("Still working…");
-        }
         watch();
     }
 
@@ -116,16 +117,39 @@ public final class Main extends Activity {
         watching.shutdownNow();
     }
 
+    @Override
+    public void onBackPressed() {
+        if (inFeatures) {
+            goTo(false);
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    private void goTo(boolean features) {
+        inFeatures = features;
+        show();
+        ((ScrollView) page.getParent()).scrollTo(0, 0);
+    }
+
     private void show() {
+        drawn++;
         page.removeAllViews();
         text("Everblock", 30, TEXT).setTypeface(Typeface.DEFAULT_BOLD);
         status = text("", 18, GREEN);
         address = null;
         log = null;
         if (Horizon.isSetUp(this, Versions.current(this))) {
-            showControls();
+            if (inFeatures) {
+                showFeatures();
+            } else {
+                showControls();
+            }
         } else {
             showSetup();
+        }
+        if (busy) {
+            status.setText("Still working…");
         }
     }
 
@@ -249,6 +273,10 @@ public final class Main extends Activity {
             }
         }
 
+        heading("Features");
+        text("Custom items, models and abilities. Players don't have to install anything.", 14, QUIET);
+        button("Choose features", false, v -> goTo(true));
+
         heading("Backups and updates");
         text("The world is backed up inside the app. Save a copy elsewhere now and then.", 14, QUIET);
         button("Save a backup", false, v -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
@@ -276,6 +304,90 @@ public final class Main extends Activity {
         log = text("", 12, QUIET);
         log.setTypeface(Typeface.MONOSPACE);
         log.setTextIsSelectable(true);
+    }
+
+    private void showFeatures() {
+        status.setText("Loading the features…");
+        button("Back to the server", false, v -> goTo(false));
+        text("Made in github.com/sevsae/Everblock-features. A feature can run any command on your server, so only "
+                + "switch on what comes from someone you trust.", 14, QUIET);
+        int mine = drawn;
+        watching.execute(() -> {
+            try {
+                JSONObject chosen = Features.chosen(this);
+                JSONObject published = Features.published();
+                runOnUiThread(() -> {
+                    if (mine == drawn) {
+                        try {
+                            listFeatures(published, chosen);
+                        } catch (JSONException e) {
+                            tell("The list of features is damaged.");
+                        }
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (mine == drawn && !busy) {
+                        status.setText("Couldn't load the features");
+                        text(String.valueOf(e.getMessage()), 14, QUIET);
+                        button("Try again", true, v -> show());
+                    }
+                });
+            }
+        });
+    }
+
+    private void listFeatures(JSONObject published, JSONObject chosen) throws JSONException {
+        if (!busy) {
+            status.setText("Features");
+        }
+        String problem = chosen.optString("problem");
+        if (!problem.isEmpty()) {
+            text(problem, 16, TEXT);
+        }
+        List<JSONObject> all = Features.list(published);
+        boolean outdated = false;
+        for (JSONObject feature : Features.list(chosen)) {
+            JSONObject newest = Features.find(published, feature.getString("id"));
+            if (newest == null) {
+                all.add(feature);
+            } else if (!newest.getString("sha1").equals(feature.getString("sha1"))) {
+                outdated = true;
+            }
+        }
+        if (outdated) {
+            button("Update my features", true, v -> ask("Get the newest version of the features you switched on? "
+                    + "The server restarts.", () -> changeFeatures(published, null, false)));
+        }
+        for (JSONObject feature : all) {
+            String id = feature.getString("id");
+            String name = feature.getString("name");
+            String creator = feature.getString("creator");
+            boolean on = Features.find(chosen, id) != null;
+            boolean gone = Features.find(published, id) == null;
+            boolean fits = Features.fits(feature, Versions.current(this));
+            Switch view = newSwitch(name, on);
+            view.setEnabled(on || fits);
+            view.setOnClickListener(v -> {
+                view.setChecked(on);
+                ask(on ? "Switch off " + name + "? Things players already made with it stay in the world, but lose "
+                        + "what was special about them. The server restarts."
+                        : "Switch on " + name + " by " + creator + "? Players are asked to download how it looks when "
+                        + "they join. The server restarts.",
+                        () -> changeFeatures(published, id, !on));
+            });
+            page.addView(view);
+            text(feature.getString("description") + "\nBy " + creator + "."
+                    + (fits ? "" : " Not for Minecraft " + Versions.current(this) + ", so it does nothing here.")
+                    + (gone ? " No longer published: it keeps working, but can lose its looks." : ""), 14, QUIET);
+        }
+        if (all.isEmpty()) {
+            text("There are no features yet.", 16, QUIET);
+        }
+    }
+
+    private void changeFeatures(JSONObject published, String id, boolean on) {
+        run("Changing the features…", () -> Features.change(this, published, id, on));
     }
 
     private void askSwitch(String from, String to) {
