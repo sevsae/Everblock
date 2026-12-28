@@ -3,12 +3,13 @@
 Everything is real: the app downloads Minecraft from Mojang, prepares it and runs it, and this script asks the server
 for its status like a player's game does. The owner of this repository agreed to the EULA for these test servers.
 """
-import json, pathlib, re, socket, struct, subprocess, sys, time
+import io, json, pathlib, re, socket, struct, subprocess, sys, time, zipfile, zlib
 import xml.etree.ElementTree as ET
 
 APP = "io.github.sevsae.everblock"
 FILES = f"/data/data/{APP}/files"
 OLD, NEW = "26.3", "26.4.1"
+PROTOCOL = {OLD: 777, NEW: 779}
 HOME = {OLD: f"{FILES}/server", NEW: f"{FILES}/server-{NEW}"}
 shots = pathlib.Path("screenshots")
 shots.mkdir(exist_ok=True)
@@ -105,6 +106,53 @@ def varint(n):
             return out
 
 
+def number(stream):
+    value = shift = 0
+    while True:
+        byte = stream.read(1)[0]
+        value |= (byte & 127) << shift
+        shift += 7
+        if byte < 128:
+            return value
+
+
+def offered(version):
+    """The link to the resource pack that a joining player is offered, or None. Leaves before entering the world."""
+    with socket.create_connection(("127.0.0.1", 25565), 10) as link:
+        link.settimeout(10)
+        stream = link.makefile("rb")
+        compressed = joined = False
+
+        def send(body):
+            body = b"\0" + body if compressed else body
+            link.sendall(varint(len(body)) + body)
+
+        send(b"\0" + varint(PROTOCOL[version]) + b"\x09localhost" + struct.pack(">H", 25565) + b"\x02")
+        send(b"\0\x07Steve_1" + bytes(16))
+        try:
+            while True:
+                body = stream.read(number(stream))
+                # The answer to the login comes as it is, even when compression was just switched on.
+                if compressed and (joined or body[0] != 2):
+                    rest = io.BytesIO(body)
+                    size = number(rest)
+                    body = zlib.decompress(rest.read()) if size else rest.read()
+                if not joined:
+                    assert body[0] in (2, 3), f"not let in: {body[:300]}"
+                    if body[0] == 3:
+                        compressed = True
+                    else:
+                        send(b"\x03")
+                        joined = True
+                elif found := re.search(rb"https://[\w./-]+?\.zip", body):
+                    return found[0].decode()
+                elif b"minecraft\x04core" in body:
+                    send(b"\x07\0")  # which data packs this player has: none
+        except (TimeoutError, IndexError):
+            assert joined
+            return None
+
+
 def ping(protocol):
     """The server's answer to a game that has it in its server list."""
     with socket.create_connection(("127.0.0.1", 25565), 10) as link:
@@ -112,18 +160,8 @@ def ping(protocol):
         hello = b"\0" + varint(protocol) + b"\x09localhost" + struct.pack(">H", 25565) + b"\x01"
         link.sendall(varint(len(hello)) + hello + b"\x01\0")
         stream = link.makefile("rb")
-
-        def number():
-            value = shift = 0
-            while True:
-                byte = stream.read(1)[0]
-                value |= (byte & 127) << shift
-                shift += 7
-                if byte < 128:
-                    return value
-
-        number(), number()
-        return json.loads(stream.read(number()))
+        number(stream), number(stream)
+        return json.loads(stream.read(number(stream)))
 
 
 def running(version, seconds=420):
@@ -146,6 +184,28 @@ def console(version, command):
 
 def seed(version):
     return wait("the world's seed", lambda: re.search(r"-?\d{4,}", console(version, "seed"))[0])
+
+
+def packs(version):
+    return sorted(re.findall(r"file/([\w-]+)\.zip", console(version, "datapack list enabled")))
+
+
+def add_broken_feature(version):
+    """As if a feature was switched on that GitHub's check let through, but the server can't load."""
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as zipped:
+        zipped.writestr("pack.mcmeta", '{"pack":{"description":"Broken","min_format":121,"max_format":129}}')
+        zipped.writestr("data/broken_one/recipe/x.json", '{"type":"minecraft:nope"}')
+    folder = f"{HOME[version]}/features"
+    chosen = json.loads(file(version, "features/chosen.json"))
+    good = chosen["features"][0]
+    chosen["features"].append(dict(good, id="broken_one", name="Broken One", sha1="0" * 40))
+    pathlib.Path("broken.zip").write_bytes(data.getvalue())
+    pathlib.Path("chosen.json").write_text(json.dumps(chosen))
+    adb("push", "broken.zip", "chosen.json", "/data/local/tmp/")
+    # Copying the app's own files first keeps their owner.
+    shell(f"cd {folder} && cp -a chosen.json chosen.old.json && cp -a {good['sha1']}.zip {'0' * 40}.zip"
+          f" && cat /data/local/tmp/broken.zip > {'0' * 40}.zip && cat /data/local/tmp/chosen.json > chosen.json")
 
 
 def main(first, second):
@@ -185,15 +245,42 @@ def main(first, second):
     running(OLD)
     assert seed(OLD) == first_seed
 
-    print("== Switching to", NEW)
+    print("== Custom features")
     shell(f"am start -W -n {APP}/.Main")
+    assert packs(OLD) == [] and offered(OLD) is None
+    tap("Choose features")
+    tap("Swift Blade")
+    shot("3-features")
+    tap("Continue")
+    wait("the feature is on", lambda: packs(OLD) == ["everblock-swift_blade"], 420)
+    running(OLD)
+    looks = offered(OLD)
+    assert looks and looks.endswith("/resources.zip"), looks
+    assert wait("the switch", lambda: look_for("Swift Blade")).get("checked") == "true"
+    tap("Back to the server")
+    tap("Stop server")
+    wait("the start button", lambda: look_for("Start server"), 150)
+    add_broken_feature(OLD)
+    tap("Start server")
+    wait("the broken feature is undone", lambda: "Broken One" in file(OLD, "features/chosen.json")
+         and "broken_one" not in file(OLD, "features/chosen.json"), 420)
+    running(OLD)
+    wait("only the good feature is on", lambda: packs(OLD) == ["everblock-swift_blade"], 120)
+    tap("Choose features")
+    wait("the app says what happened", lambda: look_for("couldn't start with Broken One"))
+    shot("4-undone")
+    tap("Back to the server")
+
+    print("== Switching to", NEW)
     tap(f"Switch to Minecraft {NEW}")
-    shot("3-switch")
+    shot("5-switch")
     tap("A copy of my world")
     running(NEW, 1200)
     assert seed(NEW) == first_seed, "it isn't the same world"
     assert [p["name"] for p in json.loads(file(NEW, "ops.json"))] == ["Steve_1"]
     shell(f"test -f {HOME[OLD]}/world/level.dat")
+    assert packs(NEW) == ["everblock-swift_blade"], packs(NEW)
+    assert offered(NEW) == looks, offered(NEW)
     wait("the app says so", lambda: find(f"Running Minecraft {NEW}"))
 
     print("== Older versions")
@@ -217,12 +304,21 @@ def main(first, second):
     running(OLD)
     assert seed(OLD) == first_seed
 
+    print("== Switching the feature off")
+    tap("Choose features")
+    tap("Swift Blade")
+    tap("Continue")
+    wait("the feature is off", lambda: packs(OLD) == [], 420)
+    running(OLD)
+    assert offered(OLD) is None, offered(OLD)
+    tap("Back to the server")
+
     print("== Stopping")
     tap("Stop server")
     wait("the start button", lambda: look_for("Start server"), 150)
     wait("the service is off", lambda: not service_on())
     wait("no server is left running", lambda: not shell("pgrep -f 'lib(server|engine)_' || true").strip())
-    shot("4-stopped")
+    shot("6-stopped")
 
 
 try:
