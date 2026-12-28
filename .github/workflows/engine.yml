@@ -1,0 +1,84 @@
+name: Engine
+# Builds Horizon's server programs for Android: arm64-v8a for tablets, x86_64 for the emulator the app is tested in.
+# It takes about an hour, so the result is kept until the Horizon commit, the patch or this file changes.
+on:
+  push:
+    branches: [main]
+    paths: [horizon.conf, 'patches/**', '.github/workflows/engine.yml']
+  workflow_call:
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.abi }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The Tab S10 FE's cores, and every tablet chip since about 2019, run Cortex-A76 code.
+          - { abi: arm64-v8a, target: aarch64-linux-android, cpu: cortex-a76 }
+          - { abi: x86_64, target: x86_64-linux-android, cpu: x86-64-v2 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: grep -v '^#' horizon.conf >> "$GITHUB_ENV"
+      - id: built
+        uses: actions/cache@v4
+        with:
+          path: out
+          key: engine-${{ matrix.abi }}-${{ hashFiles('horizon.conf', 'patches/**', '.github/workflows/engine.yml') }}
+      - if: steps.built.outputs.cache-hit != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: horizon-rust/horizon
+          ref: ${{ env.HORIZON_COMMIT }}
+          path: horizon
+          persist-credentials: false
+      - if: steps.built.outputs.cache-hit != 'true'
+        name: Patch and prepare
+        run: |
+          python3 patches/android.py horizon
+          rustup toolchain install "$(cat horizon/tools/ci/rust-version)" --profile minimal --target ${{ matrix.target }}
+          rustup default "$(cat horizon/tools/ci/rust-version)"
+          # The window library expects an Android app's entry point. The server opens no window: an empty one will do.
+          echo 'void android_main(void *app) { (void)app; }' > android_main.c
+          bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/${{ matrix.target }}30-clang" -c android_main.c -o android_main.o
+          # cargo and the cc crate name the target differently in their variables.
+          lower=$(echo ${{ matrix.target }} | tr - _); upper=$(echo "$lower" | tr a-z A-Z)
+          {
+            echo "CARGO_TARGET_${upper}_LINKER=${{ matrix.target }}30-clang"
+            echo "CC_$lower=${{ matrix.target }}30-clang"
+            echo "CXX_$lower=${{ matrix.target }}30-clang++"
+            echo "AR_$lower=llvm-ar"
+            # Replaces the repository's -Zthreads=8, which costs memory this machine doesn't have.
+            echo "RUSTFLAGS=-C target-cpu=${{ matrix.cpu }} -C link-arg=$PWD/android_main.o"
+            echo "HORIZON_GAME_BUILD_ID=$HORIZON_COMMIT"
+          } >> "$GITHUB_ENV"
+      - if: steps.built.outputs.cache-hit != 'true'
+        name: Build the server
+        working-directory: horizon
+        run: cargo build --release --locked --target ${{ matrix.target }} -p horizon-server --bin horizon-server
+      - if: steps.built.outputs.cache-hit != 'true'
+        name: Build the game
+        working-directory: horizon
+        run: cargo build --release --locked -j2 --target ${{ matrix.target }} -p horizon-game --no-default-features --bin horizon-client
+      - if: steps.built.outputs.cache-hit != 'true'
+        name: Collect
+        run: |
+          # Android only lets an app run programs it was installed with, and only installs files named lib*.so.
+          mkdir -p "out/${{ matrix.abi }}"
+          release=horizon/target/${{ matrix.target }}/release
+          llvm-strip -o "out/${{ matrix.abi }}/libhorizon_server.so" "$release/horizon-server"
+          llvm-strip -o "out/${{ matrix.abi }}/libhorizon_engine.so" "$release/horizon-client"
+          cp horizon/LICENSE out/LICENSE.horizon.txt
+          cp horizon/THIRD_PARTY_NOTICES.md out/
+      - run: |
+          ls -l out/*
+          for f in out/${{ matrix.abi }}/*.so; do echo "$f"; readelf -d "$f" | grep NEEDED; done
+      - uses: actions/upload-artifact@v4
+        with: { name: 'engine-${{ matrix.abi }}', path: out, retention-days: 14 }
