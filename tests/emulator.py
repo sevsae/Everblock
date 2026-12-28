@@ -35,7 +35,7 @@ def wait(what, test, seconds=60):
             if found not in (None, False, "", []):  # a found screen element counts as false by itself
                 print(f"ok: {what} ({time.time() - start:.0f} s)", flush=True)
                 return found
-        except (RuntimeError, OSError, ValueError, IndexError, subprocess.TimeoutExpired, ET.ParseError):
+        except (RuntimeError, OSError, ValueError, IndexError, AttributeError, subprocess.TimeoutExpired, ET.ParseError):
             pass
         time.sleep(1)
     raise AssertionError(f"not within {seconds} s: {what}\nOn screen: {texts()}")
@@ -257,7 +257,7 @@ def main(first, second):
     running(OLD)
     looks = offered(OLD)
     assert looks and looks.endswith("/resources.zip"), looks
-    assert wait("the switch", lambda: look_for("Swift Blade")).get("checked") == "true"
+    wait("the switch is on", lambda: look_for("Swift Blade").get("checked") == "true")
     tap("Back to the server")
     tap("Stop server")
     wait("the start button", lambda: look_for("Start server"), 150)
@@ -312,6 +312,7 @@ def main(first, second):
     wait("the feature is off", lambda: packs(OLD) == [], 420)
     running(OLD)
     assert offered(OLD) is None, offered(OLD)
+    wait("the switch is off", lambda: look_for("Swift Blade").get("checked") == "false")
     tap("Back to the server")
 
     print("== Stopping")
