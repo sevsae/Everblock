@@ -30,7 +30,7 @@ def wait(what, test, seconds=60):
     while time.time() < end:
         try:
             found = test()
-            if found:
+            if found not in (None, False, '', []):  # a found screen element counts as false by itself
                 print("ok:", what, flush=True)
                 return found
         except (RuntimeError, subprocess.TimeoutExpired, ET.ParseError):
