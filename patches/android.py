@@ -16,12 +16,7 @@ CONFIG = LAUNCH + "src/config.rs"
 # (file, old, new, how many times old must be there)
 EDITS = [
     (LAUNCH + "Cargo.toml", f"cfg(any({LINUX}, ", f"cfg(any({BOTH}, ", 1),
-    (CONFIG, f"#[cfg(any({LINUX}, target_os = \"macos\", windows))]\n    let published",
-     f"#[cfg(any({BOTH}, target_os = \"macos\", windows))]\n    let published", 1),
-    (CONFIG, f"#[cfg(not(any({LINUX}, target_os = \"macos\", windows)))]\n    let published",
-     f"#[cfg(not(any({BOTH}, target_os = \"macos\", windows)))]\n    let published", 1),
-    (CONFIG, f"#[cfg(any({LINUX}, target_os = \"macos\"))]\nfn rename_new",
-     f"#[cfg(any({BOTH}, target_os = \"macos\"))]\nfn rename_new", 1),
+    (CONFIG, LINUX, BOTH, None),
     ("crates/horizon-world/src/region.rs",
      "        fs::hard_link(&self.temporary, &self.destination)?;\n",
      """        #[cfg(not(target_os = "android"))]
