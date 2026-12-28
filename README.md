@@ -72,7 +72,7 @@ GitHub builds everything; see [Actions](https://github.com/sevsae/Everblock/acti
 | `horizon.conf` | the Horizon version to build |
 | `patches/android.py` | the small changes Horizon needs to run on Android |
 | `app/` | the Android app |
-| `tests/emulator.py` | uses the app on an Android emulator before every release |
+| `tests/emulator.py` | uses the app on an Android emulator, when you run the App workflow by hand |
 | `pc/make-signing-key.ps1` | makes the key that signs the app, once |
 
 Horizon is under the [LGPL-3.0](https://github.com/horizon-rust/horizon/blob/main/LICENSE). Everblock is not made or
