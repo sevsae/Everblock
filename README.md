@@ -1,102 +1,79 @@
 # Everblock
 
-A Minecraft: Java Edition 26.3 server that lives on an Android tablet and looks after itself. Friends reach it over
-[Tailscale](https://tailscale.com), so no port is opened to the internet.
+An Android app that turns a tablet into a Minecraft Java Edition 26.3 server. It starts with the tablet, restarts
+itself if something goes wrong, backs up the world and updates itself. Friends join over
+[Tailscale](https://tailscale.com), with or without a Minecraft account.
 
-- **Light.** The server is [Horizon](https://github.com/horizon-rust/horizon), written in Rust: no Java, no Linux
-  emulation. Horizon's own benchmark, on a PC, measured 353 MB idle against 2.5 GB for Paper.
-- **Starts by itself** when the tablet boots, and comes back if the game crashes or Android closes it.
-- **Backs itself up** every 6 hours, keeping the last 8.
-- **Updates itself** from this repository once a day, only while nobody is playing. If a new version doesn't start,
-  it goes back to the old one.
-- **Control screen** in the browser: players, speed, console, backups.
+The server is [Horizon](https://github.com/horizon-rust/horizon), written in Rust. It needs a fraction of the memory
+of a Java server.
 
-## What you need
-
-- A 64-bit ARM tablet that stays plugged in, with about 4 GB free. Made for the Samsung Galaxy Tab S10 FE.
-- A Windows PC with the [Horizon launcher](https://playhorizon.dev), on which Minecraft 26.3 has been played once. It
-  supplies the game files, from your own copy of Minecraft. They are Mojang's, so they are not in this repository.
+Made for the Galaxy Tab S10 FE. Other 64-bit ARM tablets with Android 11 or newer and a chip from about 2019 or later
+should work too.
 
 ## Set it up
 
-### 1. On the PC: pack the game files
+### 1. On your PC: pack the game files
 
-Download [pc/pack-game-files.ps1](pc/pack-game-files.ps1), then in PowerShell, in the folder you saved it to:
+Minecraft's own files can't be shared here, so they come from your copy of the game. Play 26.3 once in the Horizon
+launcher, then run [`pc/pack-game-files.ps1`](pc/pack-game-files.ps1). Copy the `everblock-game-files-26.3.tar.gz` it
+makes to the tablet's Downloads folder, with a USB cable for example. Keep that file to yourself.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\pack-game-files.ps1
-```
+### 2. On the tablet: install the app
 
-Copy `everblock-game-files-26.3.tar.gz` (about 420 MB) from your desktop to the tablet's **Downloads** folder, by USB
-cable or Quick Share. Keep it to yourself.
+1. Download **Everblock.apk** from the [newest release](https://github.com/sevsae/Everblock/releases/latest) and open it.
+2. Android asks whether your browser may install apps. Allow it. If Samsung's Auto Blocker stops the installation, you
+   have to switch it off to go on (Settings > Security and privacy > Auto Blocker). You can switch it on again afterwards.
+3. Open Everblock and choose the game files.
+4. Type the Minecraft names that may join, yours first: the first one becomes the operator.
+5. Read and accept the Minecraft EULA, then tap **Create server**.
+6. Tap **Let it run all the time**, so Android doesn't stop the server to save battery.
 
-### 2. On the tablet: install the apps
+### 3. Tailscale
 
-1. **Tailscale**, from the Play Store. Sign in and connect.
-2. **Termux**, **Termux:Boot** and **Termux:API**, all three from [F-Droid](https://f-droid.org/packages/com.termux/).
-   Not from the Play Store: that Termux works differently, and the three must come from the same place.
-3. Open **Termux:Boot** once. Android doesn't let it start anything until you have.
+1. Install Tailscale from the Play Store on the tablet and sign in.
+2. In Android's Settings, search for **VPN**, tap the gear next to Tailscale and turn on **Always-on VPN**.
+3. On the [Machines page](https://login.tailscale.com/admin/machines), open the tablet's menu and choose
+   **Disable key expiry**. Otherwise the tablet signs out after 180 days.
+4. For each friend, choose **Share** in the same menu and send them the link. They need the Tailscale app and an account.
 
-### 3. On the tablet: stop Android from closing it
+Everblock shows the address to join, which starts with `100.`. On the same Wi-Fi the other address works without Tailscale.
 
-Menu names can differ a little between One UI versions.
+### 4. Keep it on
 
-- Settings → Apps → *each of* Termux, Termux:Boot, Termux:API, Tailscale → Battery → **Unrestricted**.
-- Settings → Battery → Background usage limits → **Never sleeping apps**: add the same four.
-- Settings → About tablet → Software information → tap **Build number** 7 times. Then Settings → Developer options →
-  turn on **Disable child process restrictions**.
-- Settings → Connections → More connection settings → VPN → the gear next to Tailscale → **Always-on VPN**.
-- Settings → Battery → **Battery protection** → Maximum, since the tablet stays plugged in.
+- Leave the tablet on its charger. Settings > Battery has a battery protection option that stops charging at 80%.
+- In Settings > Battery > Background usage limits, add Everblock and Tailscale to **Never auto sleeping apps**.
+- If the server still stops now and then, turn on Developer options and **Disable child process restrictions**.
 
-### 4. In Termux: install Everblock
+## Offline players
 
-```sh
-curl -fsSLO https://raw.githubusercontent.com/sevsae/Everblock/main/install.sh && sh install.sh
-```
+**Allow offline players** is on unless you switch it off. It lets people join without a Minecraft account, and nobody's
+name is checked: anyone who can reach the server can join as any name on your list, including yours, with your operator
+rights. So only share the tablet on Tailscale with people you trust, and never forward the port on your router.
 
-It asks you to accept the Minecraft EULA, then for a world name, and which players may join. Then the server is up.
+Minecraft sees everyone as a new player when you change this later. They start with an empty inventory until you change
+it back.
 
-### 5. In Tailscale's admin page
+## Updates and backups
 
-On [the Machines page](https://login.tailscale.com/admin/machines), open the tablet's **⋯** menu:
+Allow Everblock to install updates when you first tap **Check for updates**. From then on it updates itself while nobody
+is playing, after backing up the world. Android may still ask you to confirm now and then.
 
-- **Disable key expiry**. Otherwise the tablet drops off Tailscale after 180 days.
-- **Share** sends a friend a link to this one device. They need Tailscale and their own account.
+A new Minecraft version is never installed by itself, because everyone's game and the game files have to change with it.
 
-## Play
+Backups are kept inside the app, and **Save a backup** puts a copy wherever you like. If you uninstall the app, tick
+*Keep app data* or the world is gone.
 
-In Minecraft 26.3, add a server with the tablet's Tailscale address (`100.x.y.z`, shown in the Tailscale app). At home,
-the tablet's Wi-Fi address works too, without Tailscale.
+## How it is built
 
-## Everyday use
-
-In Termux:
+GitHub builds everything; see [Actions](https://github.com/sevsae/Everblock/actions).
 
 | | |
 |---|---|
-| `everblock status` | players, speed, memory |
-| `everblock panel` | open the control screen |
-| `everblock remote 100.x.y.z` | open the control screen from your other Tailscale devices too |
-| `everblock allow NAME` / `everblock op NAME` | let a player join / make them an operator |
-| `everblock stop` / `everblock start` | turn it off / on; it stays that way when the tablet restarts |
-| `everblock backup` / `everblock update` | do it now instead of waiting |
+| `horizon.conf` | the Horizon version to build |
+| `patches/android.py` | the small changes Horizon needs to run on Android |
+| `app/` | the Android app |
+| `tests/emulator.py` | uses the app on an Android emulator before every release |
+| `pc/make-signing-key.ps1` | makes the key that signs the app, once |
 
-The control screen's own Stop button only pauses the server: Everblock starts it again within a minute. Use
-`everblock stop` to keep it off.
-
-## Good to know
-
-- After a restart, unlock the tablet once. Android doesn't start apps like Termux before that.
-- Everything is in `~/everblock` inside Termux: the world in `world/`, backups in `world/backups/`. Uninstalling Termux
-  deletes them, so copy a backup somewhere else now and then: `cp ~/everblock/world/backups/*.zip ~/storage/downloads/`
-- A new Minecraft version isn't taken automatically, because it needs new game files and every player has to change
-  version too.
-
-## How it's built
-
-`horizon.env` names the Horizon commit. GitHub builds it for Android with the small changes in
-[patches/android.py](patches/android.py), tests it inside Termux on an ARM64 machine, and publishes a release only when
-that passes. [everblock](everblock) is the script that runs on the tablet.
-
-Horizon is under the GNU LGPL 3.0 or later; its licence and notices are in every release. Not an official Minecraft
-product. Not approved by or associated with Mojang or Microsoft.
+Horizon is under the [LGPL-3.0](https://github.com/horizon-rust/horizon/blob/main/LICENSE). Everblock is not made or
+approved by Mojang, Microsoft, Tailscale or Horizon's authors.
