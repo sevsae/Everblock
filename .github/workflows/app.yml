@@ -77,11 +77,16 @@ jobs:
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
           image='system-images;android-35;default;x86_64'
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
+          # The two tools look for emulated devices in different folders unless told where.
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           (yes || true) | "$sdk/sdkmanager" emulator platform-tools "$image" > /dev/null
           echo no | "$sdk/avdmanager" create avd -n tablet -k "$image" -d pixel_c
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           nohup "$ANDROID_HOME/emulator/emulator" -avd tablet -no-window -no-audio -no-boot-anim -no-snapshot \
             -gpu swiftshader_indirect -memory 4096 -partition-size 8192 > emulator.log 2>&1 &
+          sleep 10
+          kill -0 $! || { cat emulator.log; exit 1; }
       - run: python3 tests/emulator.py test/first.apk test/second.apk
       - if: always()
         run: tail -20 emulator.log
