@@ -1,0 +1,112 @@
+name: App
+# Builds the Everblock app, tries it on an Android emulator, then publishes it. Installed apps update themselves
+# from the newest release. Without the SIGNING_KEY secret (pc/make-signing-key.ps1) nothing is published.
+on:
+  push:
+    branches: [main]
+    paths: ['app/**', 'tests/**', '.github/workflows/app.yml']
+  workflow_run:
+    workflows: [Engine]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: app
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    uses: ./.github/workflows/engine.yml
+
+  build:
+    name: Build
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      signed: ${{ steps.key.outputs.signed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { name: engine-arm64-v8a, path: tablet }
+      - uses: actions/download-artifact@v4
+        with: { name: engine-x86_64, path: emulator }
+      - id: key
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          if [ -n "$SIGNING_KEY" ]; then
+            echo "$SIGNING_KEY" | base64 -di > "$RUNNER_TEMP/key.p12"
+            echo signed=true >> "$GITHUB_OUTPUT"
+          else
+            keytool -genkeypair -keystore "$RUNNER_TEMP/key.p12" -storetype PKCS12 -storepass everblock \
+              -alias test -keyalg RSA -validity 30 -dname CN=Test
+            echo '::warning::No SIGNING_KEY secret: this build is only tested, not published.'
+          fi
+      - run: |
+          shellcheck app/build.sh
+          . ./horizon.conf
+          mkdir dist test
+          sh app/build.sh tablet "$GITHUB_RUN_NUMBER" "$MINECRAFT" "$RUNNER_TEMP/key.p12" dist/Everblock.apk
+          sh app/build.sh emulator 1 "$MINECRAFT" "$RUNNER_TEMP/key.p12" test/first.apk
+          sh app/build.sh emulator 2 "$MINECRAFT" "$RUNNER_TEMP/key.p12" test/second.apk
+          echo "$GITHUB_RUN_NUMBER $MINECRAFT" > dist/latest.txt
+          rm "$RUNNER_TEMP/key.p12"
+      - uses: actions/upload-artifact@v4
+        with: { name: app, path: dist }
+      - uses: actions/upload-artifact@v4
+        with: { name: test-apps, path: test, retention-days: 3 }
+
+  test:
+    name: Try it on Android 15
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { name: test-apps, path: test }
+      - name: Start the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          image='system-images;android-35;default;x86_64'
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
+          (yes || true) | "$sdk/sdkmanager" emulator platform-tools "$image" > /dev/null
+          echo no | "$sdk/avdmanager" create avd -n tablet -k "$image" -d pixel_c
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd tablet -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader_indirect -memory 4096 -partition-size 8192 > emulator.log 2>&1 &
+      - run: python3 tests/emulator.py test/first.apk test/second.apk
+      - if: always()
+        run: tail -20 emulator.log
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: screenshots, path: screenshots, retention-days: 7 }
+
+  release:
+    name: Publish
+    needs: [build, test]
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.signed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { name: app, path: dist }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . ./horizon.conf
+          gh release create "v$MINECRAFT-$GITHUB_RUN_NUMBER" dist/Everblock.apk dist/latest.txt --target "$GITHUB_SHA" \
+            --title "Everblock $GITHUB_RUN_NUMBER for Minecraft $MINECRAFT" --notes "Open Everblock.apk on the tablet to install it.
+
+          Contains [Horizon](https://github.com/horizon-rust/horizon/tree/$HORIZON_COMMIT) (LGPL-3.0), changed by \`patches/android.py\` and built by \`.github/workflows/engine.yml\` in this repository."
