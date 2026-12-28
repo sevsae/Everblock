@@ -123,8 +123,8 @@ def offered(version):
         stream = link.makefile("rb")
         compressed = joined = False
 
-        def send(body):
-            body = b"\0" + body if compressed else body
+        def send(body, packed=True):
+            body = b"\0" + body if compressed and packed else body
             link.sendall(varint(len(body)) + body)
 
         send(b"\0" + varint(PROTOCOL[version]) + b"\x09localhost" + struct.pack(">H", 25565) + b"\x02")
@@ -132,8 +132,9 @@ def offered(version):
         try:
             while True:
                 body = stream.read(number(stream))
-                # The answer to the login comes as it is, even when compression was just switched on.
-                if compressed and (joined or body[0] != 2):
+                # The login's last packet can come as it is although compression is on. The answer has to match it.
+                packed = compressed and (joined or body[0] != 2)
+                if packed:
                     rest = io.BytesIO(body)
                     size = number(rest)
                     body = zlib.decompress(rest.read()) if size else rest.read()
@@ -142,7 +143,7 @@ def offered(version):
                     if body[0] == 3:
                         compressed = True
                     else:
-                        send(b"\x03")
+                        send(b"\x03", packed)
                         joined = True
                 elif found := re.search(rb"https://[\w./-]+?\.zip", body):
                     return found[0].decode()
